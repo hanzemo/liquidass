@@ -37,6 +37,27 @@
 static CFStringRef const kLGSafeModeNotification =
     CFSTR("dylv.liquidass/BackboarddSafeMode");
 
+// Files under /var/mobile/Library/Accessibility that are shared IPC state
+// (mmap'd by more than one process), not scratch files. These must survive
+// lgClearAccessibilityFiles(), otherwise whoever already mapped them dies
+// with SIGBUS on the next access.
+static bool lgIsSharedStateFilename(const char *name) {
+    if (!name) return false;
+    static const char *const kSuffixes[] = {
+        "-state.bin",   // liquidglass-coversheet-state.bin
+        "-shared.bin",  // liquidglass-clock-mask-shared.bin
+        "shared.bin",   // future <prefix>shared.bin
+    };
+    size_t length = strlen(name);
+    for (size_t i = 0; i < sizeof(kSuffixes) / sizeof(kSuffixes[0]); i++) {
+        size_t suffixLength = strlen(kSuffixes[i]);
+        if (length > suffixLength &&
+            strcmp(name + length - suffixLength, kSuffixes[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
 static void lgClearAccessibilityFiles(void) {
     const char *directoryPath = "/var/mobile/Library/Accessibility";
     DIR *directory = opendir(directoryPath);
@@ -46,6 +67,11 @@ static void lgClearAccessibilityFiles(void) {
     while ((entry = readdir(directory))) {
         if (strncmp(entry->d_name, "liquidass", 9) != 0 &&
             strncmp(entry->d_name, "liquidglass", 11) != 0) continue;
+        // Cross-process mmap'd state files are not scratch. Unlinking one
+        // invalidates the mapping held by the *other* process (SpringBoard or
+        // backboardd) and the next access to it faults with
+        // EXC_BAD_ACCESS (SIGBUS) / KERN_PROTECTION_FAILURE.
+        if (lgIsSharedStateFilename(entry->d_name)) continue;
         char path[PATH_MAX] = {};
         snprintf(path, sizeof(path), "%s/%s", directoryPath, entry->d_name);
         unlink(path);
@@ -392,6 +418,8 @@ static uint64_t                    g_clockMaskGeneration = 0;
 static uint64_t                    g_clockMaskUploadedGeneration = 0;
 static void                       *g_clockSharedMaskMapping = MAP_FAILED;
 static size_t                      g_clockSharedMaskMappingSize = 0;
+static dev_t                       g_clockSharedMaskDevice = 0;
+static ino_t                       g_clockSharedMaskInode = 0;
 
 static os_unfair_lock g_pipelineLock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_clockMaskLock = OS_UNFAIR_LOCK_INIT;
@@ -430,11 +458,7 @@ static void liquidGlassShutdown(void) {
     g_uniformsBuf  = nil;
     g_clockMaskTexture = nil;
     g_clockMaskData = nil;
-    if (g_clockSharedMaskMapping != MAP_FAILED) {
-        munmap(g_clockSharedMaskMapping, g_clockSharedMaskMappingSize);
-        g_clockSharedMaskMapping = MAP_FAILED;
-        g_clockSharedMaskMappingSize = 0;
-    }
+    lgDropClockSharedMaskMapping();
 }
 
 static const char *kShaderSrc = R"MSL(
@@ -985,10 +1009,35 @@ static bool lgEnsureClockSharedMaskMapping(void) {
     if (mapping == MAP_FAILED) return false;
     g_clockSharedMaskMapping = mapping;
     g_clockSharedMaskMappingSize = mappingSize;
+    g_clockSharedMaskDevice = info.st_dev;
+    g_clockSharedMaskInode = info.st_ino;
     return true;
 }
 
+// The mapping is dropped as soon as the backing file disappears (unlinked or
+// re-created by SpringBoard). Touching the old mapping after that would fault
+// in PROT_READ with SIGBUS inside the CA render thread.
+static bool lgClockSharedMaskMappingIsCurrent(void) {
+    if (g_clockSharedMaskMapping == MAP_FAILED) return false;
+    struct stat info = {};
+    if (stat(kClockSharedMaskPath, &info) != 0) return false;
+    return info.st_dev == g_clockSharedMaskDevice &&
+           info.st_ino == g_clockSharedMaskInode &&
+           (off_t)g_clockSharedMaskMappingSize <= info.st_size;
+}
+
+static void lgDropClockSharedMaskMapping(void) {
+    if (g_clockSharedMaskMapping != MAP_FAILED) {
+        munmap(g_clockSharedMaskMapping, g_clockSharedMaskMappingSize);
+        g_clockSharedMaskMapping = MAP_FAILED;
+    }
+    g_clockSharedMaskMappingSize = 0;
+    g_clockSharedMaskDevice = 0;
+    g_clockSharedMaskInode = 0;
+}
+
 static void lgRefreshClockMaskFromSharedMemory(void) {
+    if (!lgClockSharedMaskMappingIsCurrent()) lgDropClockSharedMaskMapping();
     if (!lgEnsureClockSharedMaskMapping()) return;
     LGClockSharedMaskHeader *shared =
         (LGClockSharedMaskHeader *)g_clockSharedMaskMapping;
