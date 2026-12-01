@@ -9,10 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
-    # Single-scheme build of the whole tweak takes ~15 min on a cold runner;
-    # 45 leaves headroom for a first-run brew install without queueing a
-    # second actor.
+    runs-on: ubuntu-latest
     timeout-minutes: 45
 
     env:
@@ -38,11 +35,7 @@ jobs:
           path: theos/sdks
           key: theos-sdks-16.5-git
 
-      # The archived zip of theos/sdks contains symlinks that GitHub's
-      # non-root runner cannot recreate, so `unzip` aborts the whole step with
-      # "symlink error: Permission denied" (exit 2). Cloning the repository is
-      # safe: git lets core.symlinks=false fall back to plain files instead of
-      # failing, and the SDKs only need real directories/headers to build.
+      # 保留 git clone 方式，避免 zip 解压时 symlink 权限失败
       - name: download sdks
         if: steps.cache-sdks.outputs.cache-hit != 'true'
         run: |
@@ -57,11 +50,9 @@ jobs:
 
       - name: install deps
         run: |
-          brew install ldid make
-          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
+          sudo apt-get update
+          sudo apt-get install -y ldid make
 
-      # Only roothide is built for now: three full schemes was ~45 min of
-      # compiling and contributed to the macOS runner backlog.
       - name: build and package (roothide)
         run: |
           set -euo pipefail
