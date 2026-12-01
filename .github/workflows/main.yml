@@ -49,14 +49,15 @@ jobs:
         run: echo "THEOS=$GITHUB_WORKSPACE/theos" >> $GITHUB_ENV
 
       # Ubuntu ships no ldid (it lives in the Procursus/Havoc repos, not in
-      # main/universe). Theos bundles a prebuilt Linux ldid at
-      # $THEOS/bin/ldid and its makefiles prefer it, so only make is needed.
+      # main/universe) and roothide/theos does not ship a prebuilt one in
+      # bin/ either - it builds ldid from util/ldid during "make package".
+      # So install make only; the Theos makefiles handle ldid themselves.
       - name: install deps
         run: |
           sudo apt-get update
           sudo apt-get install -y make
-          ls -l "$THEOS/bin/ldid"
-          "$THEOS/bin/ldid" -h 2>&1 | head -1 || true
+          ls -1 "$THEOS"
+          ls -1 "$THEOS/util" 2>/dev/null || true
 
       - name: build and package (roothide)
         run: |
