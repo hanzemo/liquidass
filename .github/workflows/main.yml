@@ -9,7 +9,13 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Must stay on macOS: the project Makefile hardcodes
+    #   export TARGET_CC := $(CCACHE) $(shell xcrun -f clang)
+    # and xcrun only exists there. On Linux that expands to an empty TARGET_CC
+    # and the build dies with "/usr/bin/bash: line 1: -x: command not found".
+    runs-on: macos-latest
+    # Single-scheme build of the whole tweak takes ~15 min on a cold runner;
+    # 45 leaves headroom for a first-run brew install.
     timeout-minutes: 45
 
     env:
@@ -48,16 +54,10 @@ jobs:
       - name: set THEOS env var
         run: echo "THEOS=$GITHUB_WORKSPACE/theos" >> $GITHUB_ENV
 
-      # Ubuntu ships no ldid (it lives in the Procursus/Havoc repos, not in
-      # main/universe) and roothide/theos does not ship a prebuilt one in
-      # bin/ either - it builds ldid from util/ldid during "make package".
-      # So install make only; the Theos makefiles handle ldid themselves.
       - name: install deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y make
-          ls -1 "$THEOS"
-          ls -1 "$THEOS/util" 2>/dev/null || true
+          brew install ldid make
+          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
 
       - name: build and package (roothide)
         run: |
