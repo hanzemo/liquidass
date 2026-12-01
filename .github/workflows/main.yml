@@ -6,41 +6,14 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      scheme:
-        description: "scheme"
-        required: false
-        default: "all"
-        type: choice
-        options:
-          - all
-          - rootless
-          - rootful
-          - roothide
 
 jobs:
-  setup:
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
-    steps:
-      - name: set matrix
-        id: set-matrix
-        run: |
-          SCHEME="${{ github.event.inputs.scheme }}"
-          if [ -z "$SCHEME" ] || [ "$SCHEME" = "all" ]; then
-            echo 'matrix=["rootless","rootful","roothide"]' >> $GITHUB_OUTPUT
-          else
-            echo "matrix=[\"$SCHEME\"]" >> $GITHUB_OUTPUT
-          fi
-
   build:
-    needs: setup
     runs-on: macos-latest
-    strategy:
-      matrix:
-        scheme: ${{ fromJson(needs.setup.outputs.matrix) }}
-      fail-fast: false
+    # A build of the whole tweak takes ~15 min. The previous 3-way matrix hit
+    # the 15 minute job timeout for every scheme, so build them one after
+    # another in a single job and raise the limit explicitly.
+    timeout-minutes: 90
 
     env:
       DEVICE_TARGET: "iphone:clang:16.5:14.0"
@@ -87,26 +60,40 @@ jobs:
           brew install ldid make
           echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
 
-      - name: build (${{ matrix.scheme }})
+      - name: build and package
         run: |
-          SCHEME_FLAG=""
-          if [ "${{ matrix.scheme }}" = "rootless" ]; then
-            SCHEME_FLAG="THEOS_PACKAGE_SCHEME=rootless"
-          elif [ "${{ matrix.scheme }}" = "roothide" ]; then
-            SCHEME_FLAG="THEOS_PACKAGE_SCHEME=roothide"
-          fi
-          make clean
-          make package \
-            ARCHS="arm64 arm64e" \
-            TARGET="$DEVICE_TARGET" \
-            FINALPACKAGE=1 \
-            $SCHEME_FLAG
+          set -euo pipefail
+          for SCHEME in rootful rootless roothide; do
+            case "$SCHEME" in
+              rootless) SCHEME_FLAG="THEOS_PACKAGE_SCHEME=rootless" ;;
+              roothide) SCHEME_FLAG="THEOS_PACKAGE_SCHEME=roothide" ;;
+              *)        SCHEME_FLAG="" ;;
+            esac
+            echo "::group::build $SCHEME"
+            make clean
+            make package \
+              ARCHS="arm64 arm64e" \
+              TARGET="$DEVICE_TARGET" \
+              FINALPACKAGE=1 \
+              $SCHEME_FLAG
+            mkdir -p dist
+            # make names every deb with the same version, so namespace them
+            # per scheme to keep all three artifacts around.
+            for DEB in packages/*.deb; do
+              [ -e "$DEB" ] || continue
+              mv "$DEB" "dist/$(basename "$DEB" .deb)_${SCHEME}.deb"
+            done
+            rm -rf packages
+            echo "::endgroup::"
+          done
+          ls -l dist
 
-      - name: upload package (${{ matrix.scheme }})
+      - name: upload package
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.scheme }}-package
-          path: packages/*.deb
+          name: packages
+          path: dist/*.deb
+          if-no-files-found: error
 
   release:
     needs: build
@@ -119,7 +106,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: ./all-packages
-          pattern: "*-package"
+          pattern: "packages"
           merge-multiple: true
 
       - name: update nightly release
