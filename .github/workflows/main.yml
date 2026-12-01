@@ -63,16 +63,21 @@ jobs:
         uses: actions/cache@v4
         with:
           path: theos/sdks
-          key: theos-sdks-16.5
+          key: theos-sdks-16.5-git
 
+      # The archived zip of theos/sdks contains symlinks that GitHub's
+      # non-root runner cannot recreate, so `unzip` aborts the whole step with
+      # "symlink error: Permission denied" (exit 2). Cloning the repository is
+      # safe: git lets core.symlinks=false fall back to plain files instead of
+      # failing, and the SDKs only need real directories/headers to build.
       - name: download sdks
         if: steps.cache-sdks.outputs.cache-hit != 'true'
         run: |
-          curl -LO https://github.com/theos/sdks/archive/master.zip
-          unzip -q master.zip
+          git clone --depth 1 https://github.com/theos/sdks.git sdks-src
           mkdir -p theos/sdks
-          mv sdks-master/*.sdk theos/sdks/
-          rm -rf master.zip sdks-master
+          cp -R sdks-src/*.sdk theos/sdks/
+          rm -rf sdks-src
+          ls -1 theos/sdks
 
       - name: set THEOS env var
         run: echo "THEOS=$GITHUB_WORKSPACE/theos" >> $GITHUB_ENV
