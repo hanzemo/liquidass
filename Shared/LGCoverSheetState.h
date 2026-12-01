@@ -166,9 +166,13 @@ LGCoverSheetMapSharedState(bool writable) {
 
 // Drops both cached mappings. Call this right before a shared-state file is
 // removed so that no process-local pointer into the old inode survives.
+//
+// The storage helpers already return a pointer to the file-scope static, so
+// it must be passed straight through: taking its address again would yield
+// an rvalue ("cannot take the address of an rvalue").
 static inline void LGCoverSheetInvalidateSharedState(void) {
-    LGCoverSheetUnmapState(&LGCoverSheetWritableMappingStorage());
-    LGCoverSheetUnmapState(&LGCoverSheetReadOnlyMappingStorage());
+    LGCoverSheetUnmapState(LGCoverSheetWritableMappingStorage());
+    LGCoverSheetUnmapState(LGCoverSheetReadOnlyMappingStorage());
 }
 
 static inline void
