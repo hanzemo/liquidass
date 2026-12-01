@@ -451,6 +451,12 @@ typedef struct {
     float bezelWidthPoints;
 } LGClockSharedMaskHeader;
 
+// Defined next to the clock-mask mapping helpers further down; forward
+// declared here because the file-scope destructor (which sits earlier in the
+// file) needs it. Without this the build fails with "use of undeclared
+// identifier 'lgDropClockSharedMaskMapping'".
+static void lgDropClockSharedMaskMapping(void);
+
 // clear arc globals before cxa finalization
 __attribute__((destructor))
 static void liquidGlassShutdown(void) {
