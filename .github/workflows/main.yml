@@ -10,10 +10,10 @@ on:
 jobs:
   build:
     runs-on: macos-latest
-    # A build of the whole tweak takes ~15 min. The previous 3-way matrix hit
-    # the 15 minute job timeout for every scheme, so build them one after
-    # another in a single job and raise the limit explicitly.
-    timeout-minutes: 90
+    # Single-scheme build of the whole tweak takes ~15 min on a cold runner;
+    # 45 leaves headroom for a first-run brew install without queueing a
+    # second actor.
+    timeout-minutes: 45
 
     env:
       DEVICE_TARGET: "iphone:clang:16.5:14.0"
@@ -60,32 +60,23 @@ jobs:
           brew install ldid make
           echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
 
-      - name: build and package
+      # Only roothide is built for now: three full schemes was ~45 min of
+      # compiling and contributed to the macOS runner backlog.
+      - name: build and package (roothide)
         run: |
           set -euo pipefail
-          for SCHEME in rootful rootless roothide; do
-            case "$SCHEME" in
-              rootless) SCHEME_FLAG="THEOS_PACKAGE_SCHEME=rootless" ;;
-              roothide) SCHEME_FLAG="THEOS_PACKAGE_SCHEME=roothide" ;;
-              *)        SCHEME_FLAG="" ;;
-            esac
-            echo "::group::build $SCHEME"
-            make clean
-            make package \
-              ARCHS="arm64 arm64e" \
-              TARGET="$DEVICE_TARGET" \
-              FINALPACKAGE=1 \
-              $SCHEME_FLAG
-            mkdir -p dist
-            # make names every deb with the same version, so namespace them
-            # per scheme to keep all three artifacts around.
-            for DEB in packages/*.deb; do
-              [ -e "$DEB" ] || continue
-              mv "$DEB" "dist/$(basename "$DEB" .deb)_${SCHEME}.deb"
-            done
-            rm -rf packages
-            echo "::endgroup::"
+          make clean
+          make package \
+            ARCHS="arm64 arm64e" \
+            TARGET="$DEVICE_TARGET" \
+            FINALPACKAGE=1 \
+            THEOS_PACKAGE_SCHEME=roothide
+          mkdir -p dist
+          for DEB in packages/*.deb; do
+            [ -e "$DEB" ] || continue
+            mv "$DEB" "dist/$(basename "$DEB" .deb)_roothide.deb"
           done
+          rm -rf packages
           ls -l dist
 
       - name: upload package
