@@ -59,6 +59,20 @@ jobs:
           brew install ldid make
           echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
 
+      # LiquidAssPrefs links against AltList (LGPrefsUIHelpers.m imports
+      # <AltList/ATLApplicationListMultiSelectionController.h> and the bundle
+      # Makefile sets LiquidAssPrefs_EXTRA_FRAMEWORKS += AltList). AltList is
+      # not part of Theos, so build and install it into $THEOS first.
+      - name: install AltList into Theos
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/opa334/AltList.git /tmp/AltList
+          cd /tmp/AltList
+          make clean
+          make FINALPACKAGE=1 THEOS="$THEOS" TARGET="$DEVICE_TARGET"
+          bash install_to_theos.sh
+          find "$THEOS" -name "AltList.framework" -type d
+
       - name: build and package (roothide)
         run: |
           set -euo pipefail
