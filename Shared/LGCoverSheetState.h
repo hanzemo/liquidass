@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #if __has_include(<roothide.h>)
 #include <roothide.h>
@@ -16,6 +17,10 @@
 #endif
 
 #define LG_COVER_SHEET_STATE_MAGIC 0x4c474353u
+
+// Name of the cross-process file, used by the cleanup routines so that they
+// never unlink a file some other process still has mmap'd.
+#define LG_COVER_SHEET_STATE_BASENAME "liquidglass-coversheet-state.bin"
 
 static inline const char *LGCoverSheetStatePath(void) {
     return "/var/mobile/Library/Accessibility/liquidglass-coversheet-state.bin";
@@ -32,81 +37,63 @@ typedef struct {
     float pixelsPerPoint;
 } LGCoverSheetSharedState;
 
-// Name of the cross-process file, used by the cleanup routines so that they
-// never unlink a file some other process still has open.
-#define LG_COVER_SHEET_STATE_BASENAME "liquidglass-coversheet-state.bin"
-
-// ---------------------------------------------------------------------------
-// Why this no longer uses mmap()
+// No mmap any more.
 //
-// The previous implementation mapped the state file with MAP_SHARED and kept
-// the mapping cached. Both SpringBoard and backboardd read/write that same
-// file, so any of these invalidated the mapping of the *other* process:
+// The previous implementation kept a MAP_SHARED view of this file cached in a
+// static and wrote through it every DisplayLink tick. A write into a page that
+// the kernel has already dropped faults with
+// EXC_BAD_ACCESS (SIGBUS) / KERN_PROTECTION_FAILURE - the crash in issue #93
+// and the follow-up crashes on CoverSheet dismiss. Revalidating with stat()
+// cannot prevent it: truncating the file to 0 and writing it back to 28 bytes
+// keeps st_dev, st_ino and st_size identical while every page is gone.
 //
-//   - unlink() while a mapping is live (both then fault on the first access)
-//   - ftruncate() to a smaller size, which drops the file's pages
-//   - truncate-to-0 followed by writing the 28 bytes back: st_dev, st_ino and
-//     st_size all look unchanged, so a stat() based revalidation cannot tell
-//     that the pages backing the old mapping are gone
+// pread/pwrite are syscalls: a stale file makes them fail with -1, never
+// SIGBUS. The cost is two syscalls per frame at 60 Hz, which is nothing next
+// to the render work either side of it.
 //
-// The last case reproduced as EXC_BAD_ACCESS (SIGBUS) /
-// KERN_PROTECTION_FAILURE on the first write of a CoverSheet dismiss gesture,
-// right after a page had been dropped (see issue #93).
-//
-// A bad file descriptor or a failed read/write is something we can handle;
-// a fault on a stale mapping is not. pread()/pwrite() therefore replace
-// mmap() here: they either succeed or return -1, and cannot raise SIGBUS.
-// The cost is two syscalls per access, which is negligible next to the
-// 60 Hz display-link tick that drives them.
-// ---------------------------------------------------------------------------
-
-static inline int LGCoverSheetOpen(void) {
-    // O_CLOEXEC so a fork/exec of a helper cannot inherit the handle.
-    return open(LGCoverSheetStatePath(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
-}
+// Consistency across the two processes still comes from the odd/even
+// `sequence` counter: a writer bumps it to odd, fills in the payload, bumps it
+// to even; a reader retries while it is odd or changed underneath it.
 
 static inline void
 LGCoverSheetWriteSharedState(bool active, float originXRatio,
                              float originYRatio, float pixelsPerPoint,
                              uint32_t deviceOrientation) {
-    int fd = LGCoverSheetOpen();
+    int fd = open(LGCoverSheetStatePath(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
     if (fd < 0) return;
 
-    LGCoverSheetSharedState state = {};
-
-    // Read what is there so the sequence keeps increasing across processes.
-    // A fresh or zero-length file simply yields nothing and we start at 0.
-    LGCoverSheetSharedState previous = {};
-    if (pread(fd, &previous, sizeof(previous), 0) == (ssize_t)sizeof(previous) &&
-        previous.magic == LG_COVER_SHEET_STATE_MAGIC) {
-        state.sequence = previous.sequence;
+    LGCoverSheetSharedState current = {};
+    ssize_t read = pread(fd, &current, sizeof(current), 0);
+    uint32_t sequence = 0;
+    if (read == (ssize_t)sizeof(current) &&
+        current.magic == LG_COVER_SHEET_STATE_MAGIC) {
+        sequence = current.sequence;
     }
 
-    // Publish the "a write is in progress" odd marker first, then the payload,
-    // then the even marker. Readers poll for an even sequence. This is the
-    // same seqlock protocol the mmap version used; it just goes through
-    // pread()/pwrite() now.
-    uint32_t writing = (state.sequence + 1u) | 1u;
-
-    LGCoverSheetSharedState busy = state;
-    busy.magic = LG_COVER_SHEET_STATE_MAGIC;
-    busy.sequence = writing;
-    if (pwrite(fd, &busy, sizeof(busy), 0) != (ssize_t)sizeof(busy)) {
+    // Odd sequence = "payload is being rewritten".
+    uint32_t writing = (sequence + 1u) | 1u;
+    LGCoverSheetSharedState odd = { .magic = LG_COVER_SHEET_STATE_MAGIC,
+                                    .sequence = writing };
+    if (pwrite(fd, &odd, sizeof(odd), 0) != (ssize_t)sizeof(odd)) {
         close(fd);
         return;
     }
 
-    state.magic = LG_COVER_SHEET_STATE_MAGIC;
-    state.active = active ? 1u : 0u;
-    state.deviceOrientation = deviceOrientation;
-    state.originXRatio = originXRatio;
-    state.originYRatio = originYRatio;
-    state.pixelsPerPoint = pixelsPerPoint;
-    state.sequence = writing + 1u;
-
-    // A short write leaves the odd sequence behind, so readers keep rejecting
-    // the record instead of consuming a half-updated snapshot.
-    (void)pwrite(fd, &state, sizeof(state), 0);
+    LGCoverSheetSharedState payload = {
+        .magic = LG_COVER_SHEET_STATE_MAGIC,
+        .sequence = writing + 1u,
+        .active = active ? 1u : 0u,
+        .deviceOrientation = deviceOrientation,
+        .originXRatio = originXRatio,
+        .originYRatio = originYRatio,
+        .pixelsPerPoint = pixelsPerPoint,
+    };
+    // Never shrink: a longer file is harmless, a shorter one could be seen as
+    // a half-written struct by the other process.
+    if (pwrite(fd, &payload, sizeof(payload), 0) != (ssize_t)sizeof(payload)) {
+        close(fd);
+        return;
+    }
     close(fd);
 }
 
@@ -118,26 +105,27 @@ LGCoverSheetReadSharedState(LGCoverSheetSharedState *snapshot) {
     if (fd < 0) return false;
 
     bool ok = false;
-    for (int attempt = 0; attempt < 4; attempt++) {
-        LGCoverSheetSharedState state = {};
-        ssize_t count = pread(fd, &state, sizeof(state), 0);
-        if (count != (ssize_t)sizeof(state)) break;
+    for (int attempt = 0; attempt < 4 && !ok; attempt++) {
+        LGCoverSheetSharedState first = {};
+        if (pread(fd, &first, sizeof(first), 0) != (ssize_t)sizeof(first)) break;
+        if (first.magic != LG_COVER_SHEET_STATE_MAGIC) break;
+        if (first.sequence & 1u) continue;
 
-        if (state.magic != LG_COVER_SHEET_STATE_MAGIC) break;
-        // Odd sequence means a writer is mid-update; retry.
-        if (state.sequence & 1u) continue;
+        LGCoverSheetSharedState second = {};
+        if (pread(fd, &second, sizeof(second), 0) != (ssize_t)sizeof(second)) break;
+        if (second.magic != LG_COVER_SHEET_STATE_MAGIC) break;
+        if (first.sequence != second.sequence) continue;
 
-        *snapshot = state;
+        memcpy(snapshot, &second, sizeof(*snapshot));
         ok = true;
-        break;
     }
-
     close(fd);
     return ok;
 }
 
-// Kept for the cleanup routines: there is no mapping to invalidate any more,
-// but callers still need a way to say "the file is about to be removed".
-static inline void LGCoverSheetInvalidateSharedState(void) {}
+// Kept for source compatibility with the cleanup paths; there is no cached
+// mapping to drop any more.
+static inline void LGCoverSheetInvalidateSharedState(void) {
+}
 
 #endif
