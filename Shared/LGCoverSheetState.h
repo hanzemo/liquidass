@@ -5,8 +5,6 @@
 #include <stdint.h>
 #include <fcntl.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #if __has_include(<roothide.h>)
@@ -18,6 +16,7 @@
 #endif
 
 #define LG_COVER_SHEET_STATE_MAGIC 0x4c474353u
+
 static inline const char *LGCoverSheetStatePath(void) {
     return "/var/mobile/Library/Accessibility/liquidglass-coversheet-state.bin";
 }
@@ -34,185 +33,111 @@ typedef struct {
 } LGCoverSheetSharedState;
 
 // Name of the cross-process file, used by the cleanup routines so that they
-// never unlink a file some other process still has mmap'd.
+// never unlink a file some other process still has open.
 #define LG_COVER_SHEET_STATE_BASENAME "liquidglass-coversheet-state.bin"
 
-typedef struct {
-    LGCoverSheetSharedState *mapping;
-    size_t length;
-    dev_t device;
-    ino_t inode;
-    bool writable;
-    pid_t owner; // process that created the current mapping
-} LGCoverSheetMapping;
-
-static inline void LGCoverSheetUnmapState(LGCoverSheetMapping *cache) {
-    if (!cache) return;
-    if (cache->mapping && cache->mapping != MAP_FAILED && cache->length) {
-        munmap(cache->mapping, cache->length);
-    }
-    memset(cache, 0, sizeof(*cache));
-}
-
-// Returns true when the cached mapping still refers to the very same inode
-// that currently lives at LGCoverSheetStatePath().
+// ---------------------------------------------------------------------------
+// Why this no longer uses mmap()
 //
-// If the file has been unlinked (or replaced by a fresh one) the cached
-// mapping must be dropped: keeping it around means either reading a stale
-// copy of the state, or touching pages of a file that no longer has any
-// pages resident -> SIGBUS / KERN_PROTECTION_FAILURE.
-static inline bool LGCoverSheetMappingIsCurrent(const LGCoverSheetMapping *cache) {
-    if (!cache || !cache->mapping || cache->mapping == MAP_FAILED) return false;
-
-    struct stat onDisk = {};
-    if (stat(LGCoverSheetStatePath(), &onDisk) != 0) return false;
-    if (onDisk.st_dev != cache->device || onDisk.st_ino != cache->inode)
-        return false;
-
-    // A writer inside this process already ftruncate()d the file to the
-    // payload size; a shorter file means it was re-created behind our back.
-    if ((off_t)cache->length > onDisk.st_size) return false;
-
-    return true;
-}
-
-static inline LGCoverSheetMapping *LGCoverSheetReadOnlyMappingStorage(void) {
-    static LGCoverSheetMapping storage;
-    return &storage;
-}
-
-static inline LGCoverSheetMapping *LGCoverSheetWritableMappingStorage(void) {
-    static LGCoverSheetMapping storage;
-    return &storage;
-}
-
-static inline LGCoverSheetSharedState *
-LGCoverSheetMapSharedState(bool writable) {
-    LGCoverSheetMapping *cache = writable
-        ? LGCoverSheetWritableMappingStorage()
-        : LGCoverSheetReadOnlyMappingStorage();
-
-    // Only the writer must own the mapping, because it re-runs ftruncate() on
-    // every (re)creation. Readers opened the old inode with O_RDONLY and would
-    // get SIGBUS if somebody truncated that inode under them.
-    bool canReuse = LGCoverSheetMappingIsCurrent(cache) &&
-                    (!writable || cache->owner == getpid());
-    if (canReuse) return cache->mapping;
-
-    LGCoverSheetUnmapState(cache);
-
-    int flags = writable ? (O_RDWR | O_CREAT) : O_RDONLY;
-    int fd = open(LGCoverSheetStatePath(), flags | O_CLOEXEC, 0666);
-    if (fd < 0) return NULL;
-
-    if (writable) {
-        struct stat info = {};
-        if (fstat(fd, &info) != 0) {
-            close(fd);
-            return NULL;
-        }
-        // Never shrink an inode another process may still have mapped: only
-        // grow it to the size this build expects.
-        if (info.st_size < (off_t)sizeof(LGCoverSheetSharedState) &&
-            ftruncate(fd, (off_t)sizeof(LGCoverSheetSharedState)) != 0) {
-            close(fd);
-            return NULL;
-        }
-    }
-
-    struct stat info = {};
-    if (fstat(fd, &info) != 0 ||
-        info.st_size < (off_t)sizeof(LGCoverSheetSharedState)) {
-        close(fd);
-        return NULL;
-    }
-
-    // Map a whole number of pages, never more than the file actually holds.
-    // mmap() only guarantees access to the file-backed bytes; anything past
-    // the last complete page is not backed by the inode and faults with
-    // SIGBUS as soon as a page boundary is crossed.
-    size_t pageSize = (size_t)sysconf(_SC_PAGESIZE);
-    if (!pageSize) pageSize = 4096;
-    size_t length = sizeof(LGCoverSheetSharedState);
-    length = ((length + pageSize - 1) / pageSize) * pageSize;
-    if (length > (size_t)info.st_size)
-        length = (size_t)info.st_size;
-    if (length < sizeof(LGCoverSheetSharedState)) {
-        close(fd);
-        return NULL;
-    }
-
-    int protection = PROT_READ | (writable ? PROT_WRITE : 0);
-    void *mapping = mmap(NULL, length, protection, MAP_SHARED, fd, 0);
-    if (mapping == MAP_FAILED) {
-        close(fd);
-        return NULL;
-    }
-
-    cache->mapping = (LGCoverSheetSharedState *)mapping;
-    cache->length = length;
-    cache->device = info.st_dev;
-    cache->inode = info.st_ino;
-    cache->writable = writable;
-    cache->owner = getpid();
-    close(fd);
-
-    if (writable && cache->mapping->magic != LG_COVER_SHEET_STATE_MAGIC) {
-        memset(cache->mapping, 0, sizeof(*cache->mapping));
-        cache->mapping->magic = LG_COVER_SHEET_STATE_MAGIC;
-    }
-    return cache->mapping;
-}
-
-// Drops both cached mappings. Call this right before a shared-state file is
-// removed so that no process-local pointer into the old inode survives.
+// The previous implementation mapped the state file with MAP_SHARED and kept
+// the mapping cached. Both SpringBoard and backboardd read/write that same
+// file, so any of these invalidated the mapping of the *other* process:
 //
-// The storage helpers already return a pointer to the file-scope static, so
-// it must be passed straight through: taking its address again would yield
-// an rvalue ("cannot take the address of an rvalue").
-static inline void LGCoverSheetInvalidateSharedState(void) {
-    LGCoverSheetUnmapState(LGCoverSheetWritableMappingStorage());
-    LGCoverSheetUnmapState(LGCoverSheetReadOnlyMappingStorage());
+//   - unlink() while a mapping is live (both then fault on the first access)
+//   - ftruncate() to a smaller size, which drops the file's pages
+//   - truncate-to-0 followed by writing the 28 bytes back: st_dev, st_ino and
+//     st_size all look unchanged, so a stat() based revalidation cannot tell
+//     that the pages backing the old mapping are gone
+//
+// The last case reproduced as EXC_BAD_ACCESS (SIGBUS) /
+// KERN_PROTECTION_FAILURE on the first write of a CoverSheet dismiss gesture,
+// right after a page had been dropped (see issue #93).
+//
+// A bad file descriptor or a failed read/write is something we can handle;
+// a fault on a stale mapping is not. pread()/pwrite() therefore replace
+// mmap() here: they either succeed or return -1, and cannot raise SIGBUS.
+// The cost is two syscalls per access, which is negligible next to the
+// 60 Hz display-link tick that drives them.
+// ---------------------------------------------------------------------------
+
+static inline int LGCoverSheetOpen(void) {
+    // O_CLOEXEC so a fork/exec of a helper cannot inherit the handle.
+    return open(LGCoverSheetStatePath(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
 }
 
 static inline void
 LGCoverSheetWriteSharedState(bool active, float originXRatio,
                              float originYRatio, float pixelsPerPoint,
                              uint32_t deviceOrientation) {
-    LGCoverSheetSharedState *state = LGCoverSheetMapSharedState(true);
-    if (!state || state->magic != LG_COVER_SHEET_STATE_MAGIC) return;
+    int fd = LGCoverSheetOpen();
+    if (fd < 0) return;
 
-    uint32_t sequence =
-        __atomic_load_n(&state->sequence, __ATOMIC_RELAXED);
-    uint32_t writing = (sequence + 1u) | 1u;
-    __atomic_store_n(&state->sequence, writing, __ATOMIC_RELEASE);
-    state->active = active ? 1u : 0u;
-    state->deviceOrientation = deviceOrientation;
-    state->originXRatio = originXRatio;
-    state->originYRatio = originYRatio;
-    state->pixelsPerPoint = pixelsPerPoint;
-    __atomic_store_n(&state->sequence, writing + 1u, __ATOMIC_RELEASE);
+    LGCoverSheetSharedState state = {};
+
+    // Read what is there so the sequence keeps increasing across processes.
+    // A fresh or zero-length file simply yields nothing and we start at 0.
+    LGCoverSheetSharedState previous = {};
+    if (pread(fd, &previous, sizeof(previous), 0) == (ssize_t)sizeof(previous) &&
+        previous.magic == LG_COVER_SHEET_STATE_MAGIC) {
+        state.sequence = previous.sequence;
+    }
+
+    // Publish the "a write is in progress" odd marker first, then the payload,
+    // then the even marker. Readers poll for an even sequence. This is the
+    // same seqlock protocol the mmap version used; it just goes through
+    // pread()/pwrite() now.
+    uint32_t writing = (state.sequence + 1u) | 1u;
+
+    LGCoverSheetSharedState busy = state;
+    busy.magic = LG_COVER_SHEET_STATE_MAGIC;
+    busy.sequence = writing;
+    if (pwrite(fd, &busy, sizeof(busy), 0) != (ssize_t)sizeof(busy)) {
+        close(fd);
+        return;
+    }
+
+    state.magic = LG_COVER_SHEET_STATE_MAGIC;
+    state.active = active ? 1u : 0u;
+    state.deviceOrientation = deviceOrientation;
+    state.originXRatio = originXRatio;
+    state.originYRatio = originYRatio;
+    state.pixelsPerPoint = pixelsPerPoint;
+    state.sequence = writing + 1u;
+
+    // A short write leaves the odd sequence behind, so readers keep rejecting
+    // the record instead of consuming a half-updated snapshot.
+    (void)pwrite(fd, &state, sizeof(state), 0);
+    close(fd);
 }
 
 static inline bool
 LGCoverSheetReadSharedState(LGCoverSheetSharedState *snapshot) {
     if (!snapshot) return false;
-    LGCoverSheetSharedState *state = LGCoverSheetMapSharedState(false);
-    if (!state || state->magic != LG_COVER_SHEET_STATE_MAGIC) return false;
 
+    int fd = open(LGCoverSheetStatePath(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    bool ok = false;
     for (int attempt = 0; attempt < 4; attempt++) {
-        uint32_t before =
-            __atomic_load_n(&state->sequence, __ATOMIC_ACQUIRE);
-        if (before & 1u) continue;
-        memcpy(snapshot, state, sizeof(*snapshot));
-        uint32_t after =
-            __atomic_load_n(&state->sequence, __ATOMIC_ACQUIRE);
-        if (before == after && !(after & 1u) &&
-            snapshot->magic == LG_COVER_SHEET_STATE_MAGIC) {
-            return true;
-        }
+        LGCoverSheetSharedState state = {};
+        ssize_t count = pread(fd, &state, sizeof(state), 0);
+        if (count != (ssize_t)sizeof(state)) break;
+
+        if (state.magic != LG_COVER_SHEET_STATE_MAGIC) break;
+        // Odd sequence means a writer is mid-update; retry.
+        if (state.sequence & 1u) continue;
+
+        *snapshot = state;
+        ok = true;
+        break;
     }
-    return false;
+
+    close(fd);
+    return ok;
 }
+
+// Kept for the cleanup routines: there is no mapping to invalidate any more,
+// but callers still need a way to say "the file is about to be removed".
+static inline void LGCoverSheetInvalidateSharedState(void) {}
 
 #endif
