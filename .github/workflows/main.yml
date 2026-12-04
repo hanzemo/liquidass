@@ -111,10 +111,29 @@ jobs:
           set -euo pipefail
           git clone --depth 1 https://github.com/opa334/AltList.git /tmp/AltList
           cd /tmp/AltList
+          # Locate compiler-rt: ___isOSVersionAtLeast (used by every @available
+          # check) lives in libclang_rt.ios.a and Theos's Linux toolchain does
+          # not link it by default, which is what made the AltList link fail:
+          #   Undefined symbols: "___isOSVersionAtLeast"
+          # The clang version in the path changes between toolchain releases,
+          # so find the archive instead of hardcoding 11.0.0.
+          RTLIB="$(find "$THEOS/toolchain/linux/iphone" -name 'libclang_rt.ios.a' | head -n1)"
+          if [ -n "$RTLIB" ]; then
+            RTLINK="-L$(dirname "$RTLIB") -lclang_rt.ios"
+            echo "compiler-rt: $RTLIB"
+          else
+            echo "::warning::libclang_rt.ios.a not found; @available checks may fail to link"
+            RTLINK=""
+          fi
           make clean
+          # iOS 16+ is 64-bit only: skip armv7 so the build does not spend time
+          # on a slice that is never installed (and that links differently).
           make FINALPACKAGE=1 THEOS="$THEOS" TARGET="$DEVICE_TARGET" \
+            ARCHS="arm64 arm64e" \
             TARGET_CC="$THEOS/toolchain/linux/iphone/bin/clang" \
-            TARGET_CXX="$THEOS/toolchain/linux/iphone/bin/clang++"
+            TARGET_CXX="$THEOS/toolchain/linux/iphone/bin/clang++" \
+            TARGET_LD="$THEOS/toolchain/linux/iphone/bin/ld64" \
+            LDFLAGS="$RTLINK"
           bash install_to_theos.sh
           find "$THEOS" -name "AltList.framework" -type d
 
@@ -122,6 +141,16 @@ jobs:
         run: |
           set -euo pipefail
           TC="$THEOS/toolchain/linux/iphone/bin"
+          # Same compiler-rt requirement as AltList: every @available(...)
+          # check in the project emits a reference to ___isOSVersionAtLeast.
+          RTLIB="$(find "$THEOS/toolchain/linux/iphone" -name 'libclang_rt.ios.a' | head -n1)"
+          if [ -n "$RTLIB" ]; then
+            RTLINK="-L$(dirname "$RTLIB") -lclang_rt.ios"
+            echo "compiler-rt: $RTLIB"
+          else
+            echo "::warning::libclang_rt.ios.a not found"
+            RTLINK=""
+          fi
           make clean || true
           make package \
             ARCHS="arm64 arm64e" \
@@ -131,7 +160,8 @@ jobs:
             TARGET_CC="$TC/clang" \
             TARGET_CXX="$TC/clang++" \
             TARGET_LD="$TC/ld64" \
-            > build.log 2>&1 || { tail -80 build.log; exit 1; }
+            LDFLAGS="$RTLINK" \
+            > build.log 2>&1 || { tail -100 build.log; exit 1; }
           tail -30 build.log
           mkdir -p dist
           for DEB in packages/*.deb; do
