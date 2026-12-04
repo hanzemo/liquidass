@@ -1,4 +1,4 @@
-name: build
+name: build (linux)
 
 on:
   push:
@@ -9,14 +9,18 @@ on:
 
 jobs:
   build:
-    # Must stay on macOS: the project Makefile hardcodes
-    #   export TARGET_CC := $(CCACHE) $(shell xcrun -f clang)
-    # and xcrun only exists there. On Linux that expands to an empty TARGET_CC
-    # and the build dies with "/usr/bin/bash: line 1: -x: command not found".
-    runs-on: macos-latest
-    # Single-scheme build of the whole tweak takes ~15 min on a cold runner;
-    # 45 leaves headroom for a first-run brew install.
-    timeout-minutes: 45
+    # The project Makefile hardcodes
+    #   export TARGET_CC  := $(CCACHE) $(shell xcrun -f clang)
+    #   export TARGET_CXX := $(CCACHE) $(shell xcrun -f clang++)
+    # and xcrun does not exist on Linux, so that expands to an empty TARGET_CC
+    # and the compile line degenerates into a bare "-x objective-c"
+    # ("/usr/bin/bash: line 1: -x: command not found").
+    #
+    # Make command-line variables win over the := assignments in the Makefile,
+    # so we pass TARGET_CC/TARGET_CXX/TARGET_LD explicitly below and point them
+    # at the iOS toolchain that Theos downloads into $THEOS/toolchain.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     env:
       DEVICE_TARGET: "iphone:clang:16.5:14.0"
@@ -34,14 +38,16 @@ jobs:
           path: theos
           submodules: recursive
 
+      - name: set THEOS env var
+        run: echo "THEOS=$GITHUB_WORKSPACE/theos" >> $GITHUB_ENV
+
       - name: cache sdks
         id: cache-sdks
         uses: actions/cache@v4
         with:
           path: theos/sdks
-          key: theos-sdks-16.5-git
+          key: theos-sdks-16.5-linux
 
-      # 保留 git clone 方式，避免 zip 解压时 symlink 权限失败
       - name: download sdks
         if: steps.cache-sdks.outputs.cache-hit != 'true'
         run: |
@@ -51,43 +57,99 @@ jobs:
           rm -rf sdks-src
           ls -1 theos/sdks
 
-      - name: set THEOS env var
-        run: echo "THEOS=$GITHUB_WORKSPACE/theos" >> $GITHUB_ENV
-
+      # Ubuntu 24.04+ split libxml2: there is no installable binary named
+      # "libxml2" any more (runtime is libxml2-16 / libxml2t64, headers are
+      # libxml2-dev), so ask for libxml2-dev. Optional helpers are tried one
+      # by one because a renamed package must not abort the whole job.
       - name: install deps
         run: |
-          brew install ldid make
-          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential fakeroot rsync curl perl zip git xz-utils \
+            libxml2-dev libtinfo6
+          for pkg in libplist-utils libplist3; do
+            sudo apt-get install -y --no-install-recommends "$pkg" \
+              || echo "::warning::optional package $pkg not available"
+          done
 
-      # LiquidAssPrefs links against AltList (LGPrefsUIHelpers.m imports
-      # <AltList/ATLApplicationListMultiSelectionController.h> and the bundle
-      # Makefile sets LiquidAssPrefs_EXTRA_FRAMEWORKS += AltList). AltList is
-      # not part of Theos, so build and install it into $THEOS first.
-      - name: install AltList into Theos
+      # Theos on Linux does not use the host clang: it expects
+      # $THEOS/toolchain/linux/iphone/bin/{clang,ld64}. That tree comes from
+      # the prebuilt iOS toolchain the official installer unpacks:
+      #   curl -sL .../iOSToolchain-$ARCH.tar.xz | tar -xJ -C $THEOS/toolchain/
+      - name: install ios toolchain
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "host arch: $ARCH"
+          curl -fsSL -o /tmp/iostoolchain.tar.xz \
+            "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-${ARCH}.tar.xz"
+          mkdir -p "$THEOS/toolchain"
+          tar -xJf /tmp/iostoolchain.tar.xz -C "$THEOS/toolchain"
+          ls -1 "$THEOS/toolchain"
+          ls -1 "$THEOS/toolchain/linux/iphone/bin" | head -20
+
+      - name: install ldid
+        run: |
+          set -euo pipefail
+          # Ubuntu has no ldid package (it lives in Procursus). Try the
+          # prebuilt Linux binary first, fall back to building it from Theos
+          # sources if the release asset is missing.
+          if curl -fsSL -o /tmp/ldid \
+            "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64" ; then
+            sudo install -m 755 /tmp/ldid /usr/local/bin/ldid && ldid -h | head -1
+          else
+            echo "::warning::prebuilt ldid unavailable, attempting source build"
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid-src
+            make -C /tmp/ldid-src -j"$(nproc)" \
+              || echo "::warning::ldid build failed; packaging may fail at signing"
+            sudo install -m 755 /tmp/ldid-src/ldid /usr/local/bin/ldid 2>/dev/null || true
+          fi
+
+      - name: install AltList into theos
         run: |
           set -euo pipefail
           git clone --depth 1 https://github.com/opa334/AltList.git /tmp/AltList
           cd /tmp/AltList
           make clean
-          make FINALPACKAGE=1 THEOS="$THEOS" TARGET="$DEVICE_TARGET"
+          make FINALPACKAGE=1 THEOS="$THEOS" TARGET="$DEVICE_TARGET" \
+            TARGET_CC="$THEOS/toolchain/linux/iphone/bin/clang" \
+            TARGET_CXX="$THEOS/toolchain/linux/iphone/bin/clang++"
           bash install_to_theos.sh
           find "$THEOS" -name "AltList.framework" -type d
 
       - name: build and package (roothide)
         run: |
           set -euo pipefail
-          make clean
+          TC="$THEOS/toolchain/linux/iphone/bin"
+          make clean || true
           make package \
             ARCHS="arm64 arm64e" \
             TARGET="$DEVICE_TARGET" \
             FINALPACKAGE=1 \
-            THEOS_PACKAGE_SCHEME=roothide
+            THEOS_PACKAGE_SCHEME=roothide \
+            TARGET_CC="$TC/clang" \
+            TARGET_CXX="$TC/clang++" \
+            TARGET_LD="$TC/ld64" \
+            > build.log 2>&1 || { tail -80 build.log; exit 1; }
+          tail -30 build.log
           mkdir -p dist
           for DEB in packages/*.deb; do
             [ -e "$DEB" ] || continue
             mv "$DEB" "dist/$(basename "$DEB" .deb)_roothide.deb"
           done
           rm -rf packages
+          ls -l dist
+
+      - name: verify architectures
+        run: |
+          set -euo pipefail
+          # lipo is not available on Linux; `file` already reports the Mach-O
+          # architecture of each built binary.
+          for f in $(find . -name "*.dylib" -path "*/.theos/*" 2>/dev/null | head -10); do
+            echo "== $f"
+            file "$f" || true
+          done
           ls -l dist
 
       - name: upload package
@@ -120,10 +182,10 @@ jobs:
           name: "Nightly"
           body: |
             This build was automatically generated from the latest commit on `main`.
-            
+
             **Commit SHA:** ${{ github.sha }}
             **Triggered by:** @${{ github.actor }}
-            
+
             > [!NOTE]
             > A nightly build is basically the next update partially done. Additionally, this build might have the old version number but the code itself should has the latest commit.
           prerelease: true
